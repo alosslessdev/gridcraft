@@ -1020,6 +1020,7 @@ impl Page {
     /// Returns `false` without drawing when the text needs a shaped Type3 font (Arabic) or the
     /// gradient is unusable; callers then draw the solid text instead. Stop alpha is not modelled
     /// by the PDF colour space, so a translucent stop paints opaque.
+    #[allow(clippy::too_many_arguments)]
     pub fn text_rotated_gradient(
         &mut self,
         origin: Point,
@@ -1414,6 +1415,32 @@ impl PdfDoc {
     ///
     /// Returns an error if the Arabic font is unusable, text exceeds a size limit, or the
     /// shared envelope writer refuses object counts, offsets or an allocation.
+    /// Writes the font objects for `font_ids` and returns the page-resources `/Font` entries.
+    fn write_font_objects(out: &mut craft_pdf::classic::Writer, font_ids: &[u32; FONT_SLOTS]) -> Result<String, Error> {
+        let mut font_dict = String::new();
+        for (i, id) in font_ids.iter().enumerate() {
+            if *id == 0 {
+                continue;
+            }
+            let _ = write!(font_dict, "/F{} {} 0 R ", i + 1, id);
+            if i == CID_FONT {
+                let (cid_id, desc_id) = (id + 1, id + 2);
+                out.object(*id, &format!("<< /Type /Font /Subtype /Type0 /BaseFont /{CID_BASE_FONT} /Encoding /UniGB-UTF16-H /DescendantFonts [{cid_id} 0 R] >>"))?;
+                out.object(cid_id, &format!("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{CID_BASE_FONT} /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor {desc_id} 0 R /DW {CID_WIDTH} >>"))?;
+                out.object(desc_id, &format!("<< /Type /FontDescriptor /FontName /{CID_BASE_FONT} /Flags 6 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 93 >>"))?;
+                continue;
+            }
+            if let Some(face) = i.checked_sub(EXT_FONT).and_then(|f| Font::ALL.get(f)) {
+                write_ext_font(out, *id, *face)?;
+                continue;
+            }
+            let name = Font::ALL.get(i).copied().unwrap_or_default().base_name();
+            let enc = if name.starts_with("Symbol") { "" } else { " /Encoding /WinAnsiEncoding" };
+            out.object(*id, &format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name}{enc} >>"))?;
+        }
+        Ok(font_dict)
+    }
+
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
         if let Some(error) = self.pages.iter().find_map(|page| page.error.clone()) {
             return Err(error);
@@ -1452,39 +1479,7 @@ impl PdfDoc {
         let mut kids = Vec::new();
         let mut annotations = Vec::new();
         let page_count = self.pages.len();
-        let mut font_dict = String::new();
-        for (i, id) in font_ids.iter().enumerate() {
-            if *id != 0 {
-                let _ = write!(font_dict, "/F{} {} 0 R ", i + 1, id);
-                if i == CID_FONT {
-                    let (cid_id, desc_id) = (id + 1, id + 2);
-                    out.object(
-                        *id,
-                        &format!(
-                            "<< /Type /Font /Subtype /Type0 /BaseFont /{CID_BASE_FONT} /Encoding /UniGB-UTF16-H /DescendantFonts [{cid_id} 0 R] >>"
-                        ),
-                    )?;
-                    out.object(cid_id,
-                        &format!(
-                            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{CID_BASE_FONT} /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor {desc_id} 0 R /DW {CID_WIDTH} >>"
-                        ),
-                    )?;
-                    out.object(desc_id,
-                        &format!(
-                            "<< /Type /FontDescriptor /FontName /{CID_BASE_FONT} /Flags 6 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 93 >>"
-                        ),
-                    )?;
-                    continue;
-                }
-                if let Some(face) = i.checked_sub(EXT_FONT).and_then(|f| Font::ALL.get(f)) {
-                    write_ext_font(&mut out, *id, *face)?;
-                    continue;
-                }
-                let name = Font::ALL.get(i).copied().unwrap_or_default().base_name();
-                let enc = if name.starts_with("Symbol") { "" } else { " /Encoding /WinAnsiEncoding" };
-                out.object(*id, &format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name}{enc} >>"))?;
-            }
-        }
+        let font_dict = Self::write_font_objects(&mut out, &font_ids)?;
         // Images already written, by content hash: (page, image, object id). A hash match is
         // confirmed by comparing the pixels before an object is shared.
         let mut written: HashMap<u64, Vec<(usize, usize, u32)>> = HashMap::new();
