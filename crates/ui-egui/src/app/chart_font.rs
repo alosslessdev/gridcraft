@@ -98,7 +98,16 @@ impl SheetApp {
                     return Some(Err("Invalid chart font color".into()));
                 };
                 let theme = self.session.active()?.wb.theme.clone();
-                style.color = color.resolve(&theme).map(|rgb| [rgb[0], rgb[1], rgb[2], 255]);
+                let resolved = color.resolve(&theme).map(|rgb| [rgb[0], rgb[1], rgb[2], 255]);
+                if resolved.is_some() {
+                    // The fill is one property: an explicit colour must show, so the role's own
+                    // gradient/pattern/picture (which all outrank `color`) are dropped. "auto"
+                    // only clears the colour and leaves a decorative fill alone.
+                    style.gradient = None;
+                    style.pattern = None;
+                    style.picture = None;
+                }
+                style.color = resolved;
             }
             "home.bold" => style.bold = Some(p["on"].as_bool().unwrap_or(!current.bold.unwrap_or(false))),
             "home.italic" => style.italic = Some(p["on"].as_bool().unwrap_or(!current.italic.unwrap_or(false))),

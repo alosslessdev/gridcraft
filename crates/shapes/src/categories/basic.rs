@@ -697,7 +697,7 @@ mod tests {
             let paths = path(preset, -1.0, 96.0);
             for path in &paths {
                 for &[x, y] in &path.points {
-                    assert!(x >= 0.0 && y >= 0.0 && y <= 96.0, "{preset:?}: ({x}, {y})");
+                    assert!((0.0..=96.0).contains(&y) && (0.0..).contains(&x), "{preset:?}: ({x}, {y})");
                 }
             }
         }

@@ -470,6 +470,73 @@ fn stored_format(ch: &Chart) -> gridcraft_model::ChartFormat {
 }
 /// Chartex part XML for a model chart on sheet `si`. The references it uses are appended to
 /// `names` (see [`NAME_PREFIX`]).
+/// The plot-area axes, legend and chart-area surface of a ChartEx chart.
+fn chartex_axes_legend_area(s: &mut String, ch: &Chart, pareto: bool) {
+    let gap = match ch.kind {
+        ChartKind::Histogram | ChartKind::Pareto => Some("0"),
+        ChartKind::BoxWhisker => Some("1"),
+        ChartKind::Waterfall => Some("0.5"),
+        ChartKind::Funnel => Some("0.06"),
+        _ => None,
+    };
+    let title = |t: Option<&str>| {
+        t.filter(|t| !t.is_empty())
+            .map(|t| format!("<cx:title><cx:tx><cx:txData><cx:v>{}</cx:v></cx:txData></cx:tx></cx:title>", esc(t)))
+            .unwrap_or_default()
+    };
+    if let Some(gap) = gap {
+        let _ = write!(
+            s,
+            "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"{}\"/>{}{}<cx:tickLabels/></cx:axis>",
+            esc_attr(gap),
+            title(ch.x_title.as_deref()),
+            if ch.format.vertical_gridlines { gridline_xml(&ch.format.vertical_gridline) } else { String::new() }
+        );
+        if ch.kind != ChartKind::Funnel {
+            let _ = write!(
+                s,
+                "<cx:axis id=\"1\"><cx:valScaling/>{}{}<cx:tickLabels/></cx:axis>",
+                title(ch.y_title.as_deref()),
+                if ch.gridlines { gridline_xml(&ch.format.horizontal_gridline) } else { String::new() }
+            );
+        }
+    }
+    s.push_str(&crate::chart::surface_xml(&ch.format.plot_area, "cx"));
+    if pareto {
+        s.push_str("<cx:axis id=\"2\"><cx:valScaling max=\"1\" min=\"0\"/><cx:units unit=\"percentage\"/><cx:tickLabels/></cx:axis>");
+    }
+    s.push_str("</cx:plotArea>");
+    let pos = match ch.legend {
+        LegendPos::None => None,
+        LegendPos::Bottom => Some("b"),
+        LegendPos::Top => Some("t"),
+        LegendPos::Left => Some("l"),
+        LegendPos::Right => Some("r"),
+    };
+    if let Some(p) = pos {
+        let surface = crate::chart::surface_xml(&ch.format.legend, "cx");
+        if surface.is_empty() {
+            let _ = write!(s, "<cx:legend pos=\"{p}\" align=\"ctr\" overlay=\"{}\"/>", u8::from(ch.format.legend_overlay));
+        } else {
+            let _ = write!(s, "<cx:legend pos=\"{p}\" align=\"ctr\" overlay=\"{}\">{surface}</cx:legend>", u8::from(ch.format.legend_overlay));
+        }
+    }
+    s.push_str("</cx:chart>");
+    // A white chart area with a light border, like other charts.
+    if ch.format.chart_area == Default::default() {
+        let _ = write!(
+            s,
+            "<cx:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill>{GREY}</a:solidFill></a:ln></cx:spPr>"
+        );
+    } else {
+        let mut chart_area = ch.format.chart_area.clone();
+        if chart_area.fill.is_none() {
+            chart_area.fill = Some([255, 255, 255, 255]);
+        }
+        s.push_str(&crate::chart::surface_xml(&chart_area, "cx"));
+    }
+}
+
 pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<String>) -> String {
     let hierarchy = matches!(ch.kind, ChartKind::Treemap | ChartKind::Sunburst);
     let mut s = String::from(
@@ -586,69 +653,7 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
         }
     }
     s.push_str("</cx:plotAreaRegion>");
-    let gap = match ch.kind {
-        ChartKind::Histogram | ChartKind::Pareto => Some("0"),
-        ChartKind::BoxWhisker => Some("1"),
-        ChartKind::Waterfall => Some("0.5"),
-        ChartKind::Funnel => Some("0.06"),
-        _ => None,
-    };
-    let title = |t: Option<&str>| {
-        t.filter(|t| !t.is_empty())
-            .map(|t| format!("<cx:title><cx:tx><cx:txData><cx:v>{}</cx:v></cx:txData></cx:tx></cx:title>", esc(t)))
-            .unwrap_or_default()
-    };
-    if let Some(gap) = gap {
-        let _ = write!(
-            s,
-            "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"{}\"/>{}{}<cx:tickLabels/></cx:axis>",
-            esc_attr(gap),
-            title(ch.x_title.as_deref()),
-            if ch.format.vertical_gridlines { gridline_xml(&ch.format.vertical_gridline) } else { String::new() }
-        );
-        if ch.kind != ChartKind::Funnel {
-            let _ = write!(
-                s,
-                "<cx:axis id=\"1\"><cx:valScaling/>{}{}<cx:tickLabels/></cx:axis>",
-                title(ch.y_title.as_deref()),
-                if ch.gridlines { gridline_xml(&ch.format.horizontal_gridline) } else { String::new() }
-            );
-        }
-    }
-    s.push_str(&crate::chart::surface_xml(&ch.format.plot_area, "cx"));
-    if pareto {
-        s.push_str("<cx:axis id=\"2\"><cx:valScaling max=\"1\" min=\"0\"/><cx:units unit=\"percentage\"/><cx:tickLabels/></cx:axis>");
-    }
-    s.push_str("</cx:plotArea>");
-    let pos = match ch.legend {
-        LegendPos::None => None,
-        LegendPos::Bottom => Some("b"),
-        LegendPos::Top => Some("t"),
-        LegendPos::Left => Some("l"),
-        LegendPos::Right => Some("r"),
-    };
-    if let Some(p) = pos {
-        let surface = crate::chart::surface_xml(&ch.format.legend, "cx");
-        if surface.is_empty() {
-            let _ = write!(s, "<cx:legend pos=\"{p}\" align=\"ctr\" overlay=\"{}\"/>", u8::from(ch.format.legend_overlay));
-        } else {
-            let _ = write!(s, "<cx:legend pos=\"{p}\" align=\"ctr\" overlay=\"{}\">{surface}</cx:legend>", u8::from(ch.format.legend_overlay));
-        }
-    }
-    s.push_str("</cx:chart>");
-    // A white chart area with a light border, like other charts.
-    if ch.format.chart_area == Default::default() {
-        let _ = write!(
-            s,
-            "<cx:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill>{GREY}</a:solidFill></a:ln></cx:spPr>"
-        );
-    } else {
-        let mut chart_area = ch.format.chart_area.clone();
-        if chart_area.fill.is_none() {
-            chart_area.fill = Some([255, 255, 255, 255]);
-        }
-        s.push_str(&crate::chart::surface_xml(&chart_area, "cx"));
-    }
+    chartex_axes_legend_area(&mut s, ch, pareto);
     s.push_str(&crate::chart::format_extension(&stored_format(ch), "cx"));
     s.push_str("</cx:chartSpace>");
     s

@@ -86,6 +86,28 @@ fn chart_font_color_accepts_theme_objects_and_resolves_in_the_workbook() {
 }
 
 #[test]
+fn chart_font_color_replaces_a_local_gradient_so_the_chosen_colour_shows() {
+    let mut session = Session::new();
+    session.new_workbook();
+    session.execute("cell.set", json!({"cell":"A1", "input":"1"})).unwrap();
+    let id = session.execute("insert.chart", json!({"range":"A1", "type":"column", "title":"Sales"})).unwrap()["chart"].as_u64().unwrap() as u32;
+    let mut app = SheetApp::new(session, Default::default());
+    let ctx = egui::Context::default();
+    chartview::select_element(&ctx, id, chartview::ChartElement::Title);
+    app.chart_context = Some(ctx);
+    app.select_object_id(Some(id));
+    // The role carries its own gradient; picking a solid colour must replace it as one fill.
+    let mut gradient = gridcraft_engine::model::ChartGradient::two_stop([255, 0, 0, 255], [0, 0, 255, 255]);
+    gradient.angle = Some(90.0);
+    app.run("chart.set", json!({"chart": id, "format": {"text": {"title": {"gradient": gradient}}}})).unwrap();
+    assert!(app.session.doc().unwrap().wb.active().unwrap().charts[0].format.text_style("title").gradient.is_some());
+    app.run("home.fontColor", json!({"color":"#123456"})).unwrap();
+    let style = app.session.doc().unwrap().wb.active().unwrap().charts[0].format.text_style("title").clone();
+    assert_eq!(style.color, Some([0x12, 0x34, 0x56, 255]), "the chosen colour is stored");
+    assert!(style.gradient.is_none(), "the gradient that would outrank it is dropped: {style:?}");
+}
+
+#[test]
 fn explicit_cell_font_target_stays_a_cell_command_when_chart_is_selected() {
     let mut session = Session::new();
     session.new_workbook();

@@ -540,7 +540,7 @@ pub(super) fn text_effects(base: &Prim) -> Vec<Prim> {
 
 /// The same text at `(dx, dy)`, in `color`, with its effects cleared so copies never recurse.
 fn text_copy(base: &Prim, dx: f32, dy: f32, color: Rgba) -> Prim {
-    let Prim::Text { x, y, text, size, bold, align, valign, rotation, role, format, color: _, .. } = base else {
+    let Prim::Text { x, y, text, size, bold, align, valign, rotation, role, format, .. } = base else {
         return base.clone();
     };
     let mut format = format.clone();

@@ -4149,6 +4149,24 @@ fn an_explicit_fill_replaces_the_inherited_fill_as_a_unit() {
 }
 
 #[test]
+fn a_label_format_with_both_a_colour_and_a_gradient_renders_the_gradient() {
+    use gridcraft_model::ChartTextFormat;
+    // `ChartTextFormat` documents `gradient` as replacing the solid `color`, so a format that
+    // sets both must not lose the gradient when the merge resolves the fill.
+    let mut c = chart(ChartKind::ColumnClustered);
+    c.data_labels = true;
+    let labels = ChartDataLabels {
+        text: ChartTextFormat { color: Some([9, 9, 9, 255]), gradient: Some(text_gradient()), ..Default::default() },
+        ..Default::default()
+    };
+    c.format.data_label_options = Some(labels);
+    let d = sample(ChartKind::ColumnClustered);
+    let prims = render(&c, &d, 640.0, 400.0, &ApproxMeasure);
+    let label = prims.iter().find(|p| matches!(p, Prim::Text { role, .. } if role == "data_labels")).expect("data label");
+    assert!(matches!(label, Prim::Text { fill, .. } if fill.is_gradient()), "the gradient outranks the colour: {label:?}");
+}
+
+#[test]
 fn gradient_text_rasters_in_several_colours_while_solid_text_does_not() {
     let prim = |fill: TextFill| Prim::Text {
         role: "title".into(),
@@ -4168,24 +4186,25 @@ fn gradient_text_rasters_in_several_colours_while_solid_text_does_not() {
     let solid = rasterize(&[prim(TextFill::Solid)], w, h, [255, 255, 255, 255]);
     let gradient = rasterize(&[prim(TextFill::Gradient(Box::new(text_gradient())))], w, h, [255, 255, 255, 255]);
     // The glyphs were actually drawn: a good part of the box is no longer background.
-    let ink = |img: &[u8]| img.chunks_exact(4).filter(|p| p[..3] != [255, 255, 255]).count();
+    let ink = |img: &[u8]| img.as_chunks::<4>().0.iter().filter(|p| p[..3] != [255, 255, 255]).count();
     assert!(ink(&solid) > 200, "solid text drew {} pixels", ink(&solid));
     assert_eq!(ink(&solid), ink(&gradient), "the fill does not change glyph coverage");
     // A solid red run never has a pixel where red is low and blue high; the gradient's top does.
-    let has = |img: &[u8], f: &dyn Fn(&[u8]) -> bool| img.chunks_exact(4).any(f);
+    let has = |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().any(f);
     assert!(has(&solid, &|p| p[0] > 200 && p[2] < 100), "solid text is red");
     assert!(!has(&solid, &|p| p[2] > 200 && p[0] < 100), "solid text is never blue");
     assert!(has(&gradient, &|p| p[0] > 200 && p[2] < 100), "the gradient starts red");
     assert!(has(&gradient, &|p| p[2] > 200 && p[0] < 100), "the gradient ends blue");
     // 90° runs top→bottom (DrawingML's clockwise angle): red is above blue.
-    let first_row = |img: &[u8], f: &dyn Fn(&[u8]) -> bool| img.chunks_exact(4).enumerate().find(|(_, p)| f(p)).map(|(i, _)| i / w as usize);
+    let first_row =
+        |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().enumerate().find(|(_, p)| f(p)).map(|(i, _)| i / w as usize);
     let red_row = first_row(&gradient, &|p| p[0] > 200 && p[2] < 100).expect("red");
     let blue_row = first_row(&gradient, &|p| p[2] > 200 && p[0] < 100).expect("blue");
     assert!(red_row < blue_row, "red at row {red_row} is above blue at {blue_row}");
     // Distinct colour triples: the ramp spans many, the solid run only its blends to the background.
     let triples = |img: &[u8]| {
         let mut set = std::collections::HashSet::new();
-        for p in img.chunks_exact(4).filter(|p| p[3] > 0 && p[..3] != [255, 255, 255]) {
+        for p in img.as_chunks::<4>().0.iter().filter(|p| p[3] > 0 && p[..3] != [255, 255, 255]) {
             set.insert([p[0], p[1], p[2]]);
         }
         set.len()
@@ -4211,5 +4230,5 @@ fn a_rotated_gradient_run_stays_inside_its_box() {
     };
     let img = rasterize(&[prim], 40, 200, [255, 255, 255, 255]);
     assert_eq!(img.len(), 40 * 200 * 4);
-    assert!(img.chunks_exact(4).any(|p| p[..3] != [255, 255, 255]), "the rotated run was drawn");
+    assert!(img.as_chunks::<4>().0.iter().any(|p| p[..3] != [255, 255, 255]), "the rotated run was drawn");
 }

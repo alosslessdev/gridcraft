@@ -699,6 +699,7 @@ fn pareto_chartex_parts() {
         id: 1,
         kind: ChartKind::Pareto,
         anchor: Default::default(),
+        format: Default::default(),
         title: None,
         series: vec![Series {
             name: Some("Data!$B$1".into()),
@@ -745,6 +746,7 @@ fn pareto_multi_series_keeps_one_hidden_column_per_extra_series() {
         id: 1,
         kind: ChartKind::Pareto,
         anchor: Default::default(),
+        format: Default::default(),
         title: None,
         series: vec![
             Series {

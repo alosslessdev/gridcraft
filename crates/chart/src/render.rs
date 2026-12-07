@@ -172,17 +172,13 @@ fn merge_label_text(style: &mut ChartTextFormat, text: &ChartTextFormat) {
     // a solid point colour cannot keep painting under the role's gradient and a point gradient
     // cannot hide behind an inherited picture. A format with no fill keeps the inherited one.
     if text.color.is_some() || text.gradient.is_some() || text.pattern.is_some() || text.picture.is_some() {
+        // The four slots are copied together so nothing inherited survives this level, but the
+        // slots the format itself sets keep their documented precedence (`gradient` over
+        // `color`): a format with both a colour and a gradient renders the gradient.
         style.color = text.color.or(style.color);
         style.gradient = text.gradient.clone();
         style.pattern = text.pattern.clone();
         style.picture = text.picture.clone();
-        if text.color.is_some() {
-            // An explicit solid colour is the whole fill: drop the lower-precedence slots.
-            style.gradient = None;
-            style.pattern = None;
-            style.picture = None;
-            style.color = text.color;
-        }
     }
     style.bold = text.bold.or(style.bold);
     style.italic = text.italic.or(style.italic);
