@@ -165,9 +165,9 @@ pub(crate) fn configured_scale(lo: f64, hi: f64, zero: bool, options: &gridcraft
         let hi = if hi > 0.0 { hi } else { 1e-100 };
         let lo = if lo > 0.0 { lo } else { (hi / 1000.0).max(f64::from_bits(1)) };
         scale.min = 10f64.powf(lo.log10().floor()).max(f64::from_bits(1));
-        scale.max = 10f64.powf(hi.log10().ceil());
+        scale.max = 10f64.powf(hi.log10().ceil()).min(f64::MAX);
         if scale.max <= scale.min {
-            scale.max = scale.min * 10.0;
+            scale.max = (scale.min * 10.0).min(f64::MAX);
         }
     }
     if let Some(min) = options.minimum.filter(|v| v.is_finite() && (!options.logarithmic || *v > 0.0)) {
@@ -180,7 +180,7 @@ pub(crate) fn configured_scale(lo: f64, hi: f64, zero: bool, options: &gridcraft
         if options.maximum.is_some() && options.minimum.is_none() {
             scale.min = if options.logarithmic { scale.max / 10.0 } else { scale.max - scale.max.abs().max(1.0) };
         } else {
-            scale.max = if options.logarithmic { scale.min * 10.0 } else { scale.min + scale.min.abs().max(1.0) };
+            scale.max = if options.logarithmic { (scale.min * 10.0).min(f64::MAX) } else { scale.min + scale.min.abs().max(1.0) };
         }
     }
     scale.step = options.major_unit.filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| {

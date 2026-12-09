@@ -88,7 +88,7 @@ impl SheetApp {
                     }
                     Some(Json::String(s)) => gridcraft_engine::model::Color::from_hex(s),
                     Some(Json::Object(o)) => {
-                        let theme = o.get("theme").and_then(Json::as_u64).map(|theme| theme as u8);
+                        let theme = o.get("theme").and_then(Json::as_u64).map(|theme| theme.min(11) as u8);
                         let tint = o.get("tint").and_then(Json::as_f64).unwrap_or(0.0);
                         theme.map(|theme| gridcraft_engine::model::Color::Theme(theme.min(11), (tint.clamp(-1.0, 1.0) * 1000.0) as i16))
                     }

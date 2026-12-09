@@ -415,14 +415,17 @@ fn alt_text(app: &mut SheetApp, ui: &mut Ui) {
         "Describe what the chart shows and its context for someone who cannot see it. Two detailed sentences are usually enough.",
     ));
     ui.add_space(8.0);
-    chart_alt_text_fields(app, ui, &chart);
+    let mut format = chart.format.clone();
+    if chart_alt_text_fields(ui, id, &mut format) {
+        app.run_or_alert("chart.set", json!({"chart": id, "format": format}));
+    }
 }
 
 /// The chart's alt-text title, description and decorative flag, shared by the Alt Text pane and the
-/// Format pane's `Alt Text` section. One commit is one `chart.set`, so one undo step.
-fn chart_alt_text_fields(app: &mut SheetApp, ui: &mut Ui, chart: &gridcraft_engine::model::Chart) {
-    let id = chart.id;
-    let mut format = chart.format.clone();
+/// Format pane's `Alt Text` section. Edits land in the caller's `format` snapshot and the caller
+/// issues the single `chart.set` (one undo step) — committing here as well would let a later
+/// commit from a stale outer snapshot overwrite what was typed into these fields.
+fn chart_alt_text_fields(ui: &mut Ui, id: u32, format: &mut gridcraft_engine::model::ChartFormat) -> bool {
     let mut changed = false;
 
     ui.label(crate::widgets::tr(ui, "Title"));
@@ -459,9 +462,7 @@ fn chart_alt_text_fields(app: &mut SheetApp, ui: &mut Ui, chart: &gridcraft_engi
     if format.alt_decorative {
         format.alt_description = None;
     }
-    if changed {
-        app.run_or_alert("chart.set", json!({"chart": id, "format": format}));
-    }
+    changed
 }
 
 /// A chart alt-text field that returns the committed text on Enter or focus loss.
@@ -1518,7 +1519,10 @@ fn chart_format_controls(app: &mut SheetApp, ui: &mut Ui, chart: &gridcraft_engi
             });
         }
         if category == 0 {
-            chart_section_closed(ui, "Alt Text", |ui| chart_alt_text_fields(app, ui, chart));
+            // Edit the same snapshot the rest of the pane commits: an alt-text change and, say,
+            // the legend-overlap toggle in one frame must reach the document together, not race
+            // two commits where the outer snapshot still holds the old description.
+            chart_section_closed(ui, "Alt Text", |ui| changed |= chart_alt_text_fields(ui, id, &mut format));
         }
     });
     if changed {
@@ -2083,8 +2087,24 @@ fn chart_picture_mime(data: &[u8]) -> Option<&'static str> {
 }
 
 /// Reads `path` into a picture fill and the file name shown beside it.
+/// Largest encoded picture a fill accepts, matching the cell-picture path. The picker checks it
+/// before reading, so an oversized file cannot stall the UI thread or exhaust memory ahead of the
+/// renderer's decode limits.
+const MAX_PICTURE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads `path` into a picture fill and the file name shown beside it.
 fn chart_picture_from_path(path: &str) -> Result<(ChartPictureFill, String), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("The picture could not be read: {error}"))?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|error| format!("The picture could not be read: {error}"))?;
+    let len = file.metadata().map_err(|error| format!("The picture could not be read: {error}"))?.len();
+    if len > MAX_PICTURE_FILE_BYTES {
+        return Err(format!("Choose a picture no larger than {} MB.", MAX_PICTURE_FILE_BYTES / (1024 * 1024)));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_PICTURE_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|error| format!("The picture could not be read: {error}"))?;
+    if bytes.len() as u64 > MAX_PICTURE_FILE_BYTES {
+        return Err(format!("Choose a picture no larger than {} MB.", MAX_PICTURE_FILE_BYTES / (1024 * 1024)));
+    }
     let mime = chart_picture_mime(&bytes).ok_or_else(|| "Choose a PNG, JPEG, GIF, BMP or TIFF picture.".to_string())?;
     let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or("Picture").to_string();
     Ok((ChartPictureFill { data: std::sync::Arc::new(bytes), mime: mime.to_string(), ..Default::default() }, name))
@@ -2165,25 +2185,46 @@ fn chart_picture_controls(
 }
 
 /// Left, top, right and bottom crop insets in percent; all zero means no crop.
+/// Left, top, right and bottom crop insets from the model's `[left, top, right, bottom]` source
+/// bounds.
+fn crop_insets(source: Option<[f32; 4]>) -> [f32; 4] {
+    let source = source.map(|r| r.map(|v| v.clamp(0.0, 100.0))).unwrap_or([0.0, 0.0, 100.0, 100.0]);
+    [source[0], source[1], (100.0 - source[2]).max(0.0), (100.0 - source[3]).max(0.0)]
+}
+
+/// The model source rectangle for four insets, or `None` when every inset is zero.
+fn crop_source_rect(insets: [f32; 4]) -> Option<[f32; 4]> {
+    let crop = [insets[0], insets[1], 100.0 - insets[2], 100.0 - insets[3]];
+    (crop != [0.0, 0.0, 100.0, 100.0]).then_some(crop)
+}
+
+/// Constrains one inset so the opposing pair still leaves a sliver of the picture.
+fn clamp_crop_inset(index: usize, value: f32, insets: &[f32; 4]) -> f32 {
+    let value = value.clamp(0.0, 100.0);
+    match index {
+        0 | 1 => value.min((99.0 - insets[index + 2]).max(0.0)),
+        _ => value.min((99.0 - insets[index - 2]).max(0.0)),
+    }
+}
+
+/// Left, top, right and bottom crop insets in percent; all zero means no crop. The model stores
+/// the crop as the source rectangle the renderer reads — `[left, top, right, bottom]` bounds in
+/// percent of the picture — so the insets convert on the way in and out, and a zero inset on every
+/// side is the full picture (`None`), never a zero-area rectangle.
 fn chart_picture_crop(ui: &mut Ui, rect: &mut Option<[f32; 4]>) -> bool {
-    let mut crop = rect.map(|rect| rect.map(|value| value.clamp(0.0, 100.0))).unwrap_or([0.0; 4]);
+    let mut insets = crop_insets(*rect);
     let mut changed = false;
     for (index, label) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
-        let mut value = Some(crop[index]);
+        let mut value = Some(insets[index]);
         if chart_number_f32(ui, &format!("Crop {label} (%)"), &mut value) {
-            let mut value = value.unwrap_or(0.0).clamp(0.0, 100.0);
-            // Opposite insets are the source rectangle's two edges: a pair that meets or crosses
-            // leaves no source area, so the edited edge keeps a sliver of the picture.
-            value = match index {
-                0 | 1 => value.clamp(0.0, (crop[index + 2] - 1.0).max(0.0)),
-                _ => value.clamp((crop[index - 2] + 1.0).min(100.0), 100.0),
-            };
-            crop[index] = value;
+            // The four insets are independent, but opposing insets must leave a sliver of the
+            // picture visible: left + right and top + bottom stay under 100.
+            insets[index] = clamp_crop_inset(index, value.unwrap_or(0.0), &insets);
             changed = true;
         }
     }
     if changed {
-        *rect = (crop != [0.0; 4]).then_some(crop);
+        *rect = crop_source_rect(insets);
     }
     changed
 }

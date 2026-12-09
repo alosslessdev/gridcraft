@@ -149,7 +149,17 @@ pub fn dml_color(e: &El) -> Option<Color> {
             "folHlink" => 11,
             _ => return None,
         };
-        return Some(Color::Theme(i, 0));
+        // Colour transforms: `a:tint` lightens, `a:shade` darkens; stored in the theme tint
+        // slot (permille in the source, 1000ths in the model).
+        let ce = e.child("schemeClr")?;
+        let tint = if let Some(v) = ce.child("tint").and_then(|t| t.attr("val")).and_then(|v| v.parse::<i32>().ok()) {
+            (v / 100) as i16
+        } else if let Some(v) = ce.child("shade").and_then(|sh| sh.attr("val")).and_then(|v| v.parse::<i32>().ok()) {
+            -(v / 100) as i16
+        } else {
+            0
+        };
+        return Some(Color::Theme(i, tint));
     }
     None
 }
@@ -168,31 +178,6 @@ fn mime_for(name: &str) -> &'static str {
         "webp" => "image/webp",
         _ => "application/octet-stream",
     }
-}
-
-/// The embedded pictures a chart part's relationships point at, by relationship id.
-fn chart_pictures(cx: &mut Ctx<'_>, part: &str) -> std::collections::HashMap<String, gridcraft_model::ChartPictureFill> {
-    let mut pictures = std::collections::HashMap::new();
-    let Ok(rels) = cx.pkg.rels(part) else { return pictures };
-    for rel in rels {
-        if rel.external || !(rel.kind == "image" || rel.kind.ends_with("/image")) {
-            continue;
-        }
-        let mime = mime_for(&rel.target);
-        if mime == "application/octet-stream" {
-            continue;
-        }
-        let data = if let Some(shared) = cx.chart_media.get(&rel.target) {
-            std::sync::Arc::clone(shared)
-        } else {
-            let Ok(Some(bytes)) = cx.pkg.read(&rel.target) else { continue };
-            let data = std::sync::Arc::new(bytes);
-            cx.chart_media.insert(rel.target.clone(), std::sync::Arc::clone(&data));
-            data
-        };
-        pictures.insert(rel.id, gridcraft_model::ChartPictureFill { data, mime: mime.to_string(), ..Default::default() });
-    }
-    pictures
 }
 
 pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(), IoError> {
@@ -272,8 +257,35 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
                         if let Some(cx_xml) = cx.optional_xml(&target)? {
                             let chartex = uri.contains("chartex");
                             let was_exceeded = cx.chart_budget.exceeded;
-                            let pictures = if chartex { Default::default() } else { chart_pictures(cx, &target) };
-                            let lookup = |rid: &str| pictures.get(rid).cloned();
+                            let pictures = if chartex { Default::default() } else {
+                                // Read only the image relationships the chart part actually references
+                                // (blip r:embed), sharing payloads by target.
+                                let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
+                                fn collect(el: &crate::xml::El, set: &mut std::collections::HashSet<String>) {
+                                    if let Some(rid) = el.attr("embed") { set.insert(rid.to_string()); }
+                                    for c in &el.children { collect(c, set); }
+                                }
+                                collect(&cx_xml, &mut referenced);
+                                let mut pictures = std::collections::HashMap::new();
+                                let rels = match cx.pkg.rels(&target) { Ok(r) => r, Err(_) => Vec::new() };
+                                for rel in rels {
+                                    if rel.external || !(rel.kind == "image" || rel.kind.ends_with("/image")) { continue; }
+                                    if !referenced.contains(&rel.id) { continue; }
+                                    let mime = mime_for(&rel.target);
+                                    if mime == "application/octet-stream" { continue; }
+                                    let data = if let Some(shared) = cx.chart_media.get(&rel.target) {
+                                        std::sync::Arc::clone(shared)
+                                    } else {
+                                        let Ok(Some(bytes)) = cx.pkg.read(&rel.target) else { continue };
+                                        let data = std::sync::Arc::new(bytes);
+                                        cx.chart_media.insert(rel.target.clone(), std::sync::Arc::clone(&data));
+                                        data
+                                    };
+                                    pictures.insert(rel.id.clone(), gridcraft_model::ChartPictureFill { data, mime: mime.to_string(), ..Default::default() });
+                                }
+                                pictures
+                            };
+                            let lookup = move |rid: &str| pictures.get(rid).cloned();
                             let read = if chartex {
                                 crate::chartex::read_chartex(&cx_xml).map(|c| (c, Vec::new()))
                             } else {

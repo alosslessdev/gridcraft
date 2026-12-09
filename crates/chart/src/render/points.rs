@@ -100,6 +100,9 @@ pub(super) fn mark<'a>(chart: &'a Chart, si: usize, j: usize, r: f32, color: Rgb
                 (Some(c), w) => Some((c, w.unwrap_or(1.0))),
                 (None, Some(w)) => Some((DARK_TEXT, w)),
                 (None, None) if spec.is_some_and(|s| s.marker_no_fill) => Some((DARK_TEXT, 1.0)),
+                // A line-style marker with no configured border paints in the marker colour, not
+                // white, matching the series-level marker code.
+                (None, None) if matches!(symbol, "cross" | "plus" | "dash") => Some((fill.unwrap_or(WHITE), 0.75)),
                 (None, None) => Some((WHITE, 0.75)),
             }
         }

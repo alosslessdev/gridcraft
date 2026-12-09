@@ -165,7 +165,7 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
     // during painting, so refuse them before the shape is committed.
     let width = f64_param(p, "width").unwrap_or(144.0);
     let height = f64_param(p, "height").unwrap_or(if kind == ShapeKind::Line { 0.0 } else { 96.0 });
-    if !width.is_finite() || width < 0.0 || !height.is_finite() || height < 0.0 {
+    if !width.is_finite() || width < 0.0 || width > f32::MAX as f64 || !height.is_finite() || height < 0.0 || height > f32::MAX as f64 {
         return Err(bad("insert.shape", "shape width and height must be finite and non-negative"));
     }
     let shape = Shape {

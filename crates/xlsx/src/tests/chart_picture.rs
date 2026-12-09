@@ -141,12 +141,27 @@ fn crop_and_alpha_round_trip() {
 
     let (bytes, xml, _) = saved_chart(&ch);
     assert!(xml.contains("<a:blip r:embed=\"rId1\"><a:alphaModFix amt=\"40000\"/></a:blip>"), "{xml}");
-    assert!(xml.contains(r#"<a:srcRect l="10000" t="20000" r="30000" b="40000"/>"#), "{xml}");
+    // The model stores source bounds as coordinates; `a:srcRect` writes right/bottom as insets
+    // from those edges (ISO/IEC 29500), so 30/40 become 70/60.
+    assert!(xml.contains(r#"<a:srcRect l="10000" t="20000" r="70000" b="60000"/>"#), "{xml}");
 
     let back = read_xlsx(&bytes).unwrap().0;
     let stored = back.sheets[0].charts[0].format.series.get(&0).and_then(|style| style.picture.clone()).expect("series picture read back");
     assert_eq!(stored.alpha, Some(40));
     assert_eq!(stored.source_rect, Some([10.0, 20.0, 30.0, 40.0]));
+}
+
+#[test]
+fn a_left_only_native_crop_reads_as_a_source_rectangle() {
+    // Excel writes only the offsets it needs: `l="25000"` alone must become [25, 0, 100, 100],
+    // a visible crop — reading the raw offsets gives [25, 0, 0, 0], an empty rectangle.
+    let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:spPr><a:blipFill><a:blip r:embed="rId1"/><a:srcRect l="25000"/></a:blipFill></c:spPr></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+    let root = crate::xml::parse(xml.as_bytes()).expect("chart XML");
+    let lookup = |_rid: &str| Some(picture());
+    let mut budget = crate::chart::ChartReadBudget::new();
+    let (ch, _) = crate::chart::read_chart_media(&root, &mut budget, Some(&lookup)).expect("chart");
+    let fill = ch.format.series.get(&0).and_then(|style| style.picture.as_ref()).expect("series picture");
+    assert_eq!(fill.source_rect, Some([25.0, 0.0, 100.0, 100.0]), "the left inset is an edge, not a zero-area crop");
 }
 
 #[test]

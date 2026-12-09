@@ -176,7 +176,9 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
     };
     let mut format = root.and_then(crate::chart::read_custom_format).unwrap_or_default();
     if let Some(root) = root {
-        format.legend_overlay = root.path(&["chart", "legend"]).is_some_and(|legend| legend.flag("overlay", false));
+        if let Some(legend) = root.path(&["chart", "legend"]) {
+            format.legend_overlay = legend.flag("overlay", false);
+        }
         crate::chart::merge_native_surface(&mut format.legend, root.path(&["chart", "legend", "spPr"]));
         crate::chart::merge_native_surface(&mut format.chart_area, root.child("spPr"));
         if let Some(plot) = root.path(&["chart", "plotArea"]) {
@@ -210,9 +212,20 @@ pub(crate) fn from_dml_chartex(dc: craft_drawingml::chart::Chart, root: Option<&
                 })
                 .map(|surface| gridcraft_model::ChartStroke { color: surface.border, width: surface.border_width })
                 .unwrap_or_else(|| format.horizontal_gridline.clone());
+            // The model lists every visible series first, then appends Excel's hidden Pareto
+            // columns, so the format pass must walk them in that same order; otherwise a hidden
+            // series' fill lands on the wrong series.
             let native_series: Vec<&El> = plot
                 .path(&["plotAreaRegion"])
-                .map(|region| region.kids("series").filter(|s| s.attr("layoutId") != Some("paretoLine")).collect())
+                .map(|region| {
+                    let all: Vec<&El> = region.kids("series").filter(|s| s.attr("layoutId") != Some("paretoLine")).collect();
+                    let hidden_true = |e: &El| matches!(e.attr("hidden").map(str::trim), Some("1" | "true" | "on" | "t"));
+                    let mut ordered: Vec<&El> = all.iter().copied().filter(|s| !hidden_true(s)).collect();
+                    if kind == ChartKind::Pareto {
+                        ordered.extend(all.iter().copied().filter(|s| hidden_true(s)));
+                    }
+                    ordered
+                })
                 .unwrap_or_default();
             for (i, native_series) in native_series.into_iter().enumerate() {
                 let Some(sp) = native_series.child("spPr") else { continue };
@@ -654,7 +667,9 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
     }
     s.push_str("</cx:plotAreaRegion>");
     chartex_axes_legend_area(&mut s, ch, pareto);
-    s.push_str(&crate::chart::format_extension(&stored_format(ch), "cx"));
+    // ChartEx writes no pictures natively (surface_xml uses NoPicture), so retain every
+    // picture in the extension instead of stripping them all.
+    s.push_str(&crate::chart::format_extension_native(&stored_format(ch), "cx", &std::collections::HashSet::new()));
     s.push_str("</cx:chartSpace>");
     s
 }

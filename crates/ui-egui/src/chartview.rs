@@ -314,7 +314,10 @@ fn wedge_contains(cx: f32, cy: f32, r_outer: f32, r_inner: f32, a0: f32, a1: f32
     angle >= start && angle <= end || angle + std::f32::consts::TAU <= end
 }
 
-pub(crate) fn element_at(ui: &egui::Ui, wb: &Workbook, si: usize, chart: &gridcraft_engine::model::Chart, rect: Rect, point: Pos2) -> ChartElement {
+/// Hit test the primitives actually painted. Returns the element and the bounds the hit test
+/// gave it, so a drag can start from the label's displayed position without re-reading storage
+/// that a concurrent `select_element` may have just cleared.
+pub(crate) fn element_at(ui: &egui::Ui, wb: &Workbook, si: usize, chart: &gridcraft_engine::model::Chart, rect: Rect, point: Pos2) -> (ChartElement, Rect) {
     let z = rect.width() / chart.anchor.width.max(1.0);
     let data = gridcraft_chart::resolve(wb, si, chart);
     let drawing = gridcraft_chart::render_drawing(chart, &data, chart.anchor.width, chart.anchor.height, &EguiMeasure { painter: ui.painter(), z });
@@ -371,7 +374,7 @@ pub(crate) fn element_at(ui: &egui::Ui, wb: &Workbook, si: usize, chart: &gridcr
             let bounds = element_bounds(ui.painter(), chart, &data, &drawing, element, bounds);
             select_element(ui.ctx(), chart.id, element);
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(("chart_element_bounds", chart.id)), (element, bounds)));
-            element
+            (element, bounds)
         };
         // Whether the point landed on this primitive: the arms below test that before yielding a
         // colour, and ownership must not claim a primitive the click missed.
@@ -496,7 +499,7 @@ pub(crate) fn element_at(ui: &egui::Ui, wb: &Workbook, si: usize, chart: &gridcr
             return remember(ChartElement::Series(i));
         }
     }
-    ChartElement::ChartArea
+    (ChartElement::ChartArea, Rect::NOTHING)
 }
 
 fn points_bounds(points: &[[f32; 2]]) -> Rect {
@@ -549,20 +552,48 @@ fn series_selection_marks(drawing: &Drawing, colors: &[[u8; 4]], series: usize) 
 }
 
 /// Merged boxes of one picture's tiles: tiles that touch become one box, so a tiled fill is marked
-/// as the shape it covers rather than as a grid of frames.
-fn merge_tiles(mut tiles: Vec<Rect>) -> Vec<Rect> {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 0..tiles.len() {
-            let Some(j) = (i + 1..tiles.len()).find(|&j| tiles[i].expand(0.01).intersects(tiles[j])) else { continue };
-            tiles[i] = tiles[i].union(tiles[j]);
-            tiles.remove(j);
-            changed = true;
-            break;
-        }
+/// as the shape it covers rather than as a grid of frames. A sweep in x only compares tiles that
+/// can still touch, so a series of 10,000 disjoint picture-filled bars costs one comparison each
+/// instead of the 50 million of an all-pairs scan.
+fn merge_tiles(tiles: Vec<Rect>) -> Vec<Rect> {
+    if tiles.len() < 2 {
+        return tiles;
     }
-    tiles
+    let mut order: Vec<usize> = (0..tiles.len()).collect();
+    order.sort_by(|&a, &b| tiles[a].min.x.total_cmp(&tiles[b].min.x));
+    // Active clusters, each with the lowest input index it covers; closed ones keep that order.
+    let mut active: Vec<(Rect, usize)> = Vec::new();
+    let mut closed: Vec<(Rect, usize)> = Vec::new();
+    for index in order {
+        let mut rect = tiles[index];
+        let mut first = index;
+        // The sweep has passed a cluster whose right edge is left of this tile's left edge: no
+        // later tile can touch it, so it can be closed out of the comparison set.
+        let mut k = 0;
+        while k < active.len() {
+            if active[k].0.max.x + 0.01 < rect.min.x {
+                closed.push(active.swap_remove(k));
+            } else {
+                k += 1;
+            }
+        }
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].0.expand(0.01).intersects(rect) {
+                let (other, other_first) = active.swap_remove(i);
+                rect = rect.union(other);
+                first = first.min(other_first);
+                // The union may now reach a cluster it did not touch before.
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        active.push((rect, first));
+    }
+    closed.append(&mut active);
+    closed.sort_by_key(|(_, first)| *first);
+    closed.into_iter().map(|(rect, _)| rect).collect()
 }
 
 fn paint_series_selection(p: &Painter, marks: &[SeriesSelectionMark], origin: Pos2, z: f32) {
@@ -1174,7 +1205,8 @@ fn render_chart(p: &Painter, z: f32, wb: &Workbook, si: usize, ch: &gridcraft_en
     tests::RENDERS.with(|c| c.set(c.get() + 1));
     let data = gridcraft_chart::resolve(wb, si, ch);
     let m = EguiMeasure { painter: p, z };
-    gridcraft_chart::render_drawing(ch, &data, ch.anchor.width, ch.anchor.height, &m)
+    let labels = gridcraft_chart::ChartLabels { cumulative: crate::i18n::current(p.ctx()).tr("Cumulative %") };
+    gridcraft_chart::render_drawing_with_labels(ch, &data, ch.anchor.width, ch.anchor.height, &m, &labels)
 }
 
 /// The primitives of chart `ci` of sheet `si`: from the frame cache when the workbook, zoom and

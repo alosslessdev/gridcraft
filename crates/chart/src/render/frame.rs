@@ -376,13 +376,16 @@ pub(super) fn frame(ctx: &mut Ctx, area: Bx, cat: CatAxis, y: &ValAxis, y2: Opti
     };
     let maxw = |ctx: &Ctx, l: &[(f64, String)]| l.iter().map(|(_, t)| ctx.tw(t, ls)).fold(0.0f32, f32::max);
     if !horizontal {
-        let left = (maxw(ctx, &ylabels) + 6.0).min(area.w * 0.4).max(stub);
+        let unit_w = y.unit.name().map(|name| ctx.tw(name, lsy)).unwrap_or(0.0);
+    let left = (maxw(ctx, &ylabels) + 6.0).min(area.w * 0.4).max(stub).max(unit_w + 4.0);
         let y2labels = y2.map(ValAxis::labels);
         let right = match (&y2labels, &cat) {
             (Some(l), _) => (maxw(ctx, l) + 6.0).min(area.w * 0.3),
             (None, CatAxis::Numeric(s, f, u)) => (ctx.tw(&tick_text(f, s, *u, s.max), ls) / 2.0).min(area.w * 0.2),
             _ => 4.0,
         };
+        let y2unit_w = y2.and_then(|a| a.unit.name()).map(|name| ctx.tw(name, lsy)).unwrap_or(0.0);
+        let right = right.max(y2unit_w + 4.0);
         let levels = match &cat {
             CatAxis::Labels(_, o) => o.len() as f32,
             CatAxis::Numeric(..) | CatAxis::Table(..) => 0.0,

@@ -797,6 +797,30 @@ pub(crate) fn read_chart_media(root: &El, budget: &mut ChartReadBudget, pictures
 
 // ---------------------------------------------------------------- formatting
 
+/// Whether an axis drawn at `pos` carries the X roles for its options and tick styles: the axis
+/// along the bottom or top of the plot does — the renderer reads a horizontal bar chart's value
+/// scale from `x_axis` and paints its bottom value ticks with the `x_axis` styles and its left
+/// category ticks with `y_axis` — so import and export both follow where the axis is drawn.
+/// Without a position the element name decides (a category axis is a column chart's X axis).
+fn drawn_role_is_x(pos: Option<&str>, name: &str) -> bool {
+    match pos.filter(|pos| !pos.is_empty()) {
+        Some(pos) => matches!(pos, "b" | "t"),
+        None => matches!(name, "catAx" | "dateAx"),
+    }
+}
+
+/// Whether an axis carries the X roles for its *title*: the category axis speaks for
+/// `x_title`/`x_axis_title` and the value axis for the Y titles — the titles are read from and
+/// written back to those elements — except on a scatter chart, where both axes are value axes
+/// and the drawn position tells them apart (the bottom one is the horizontal axis).
+fn title_role_is_x(pos: Option<&str>, name: &str, scatter: bool) -> bool {
+    if scatter {
+        matches!(pos.filter(|pos| !pos.is_empty()), Some("b" | "t"))
+    } else {
+        matches!(name, "catAx" | "dateAx")
+    }
+}
+
 /// Starts from saved extension overrides, then overlays supported native properties.
 /// Absent hidden gridlines retain their stored style; the final result is sanitized before use.
 fn read_format(
@@ -816,19 +840,16 @@ fn read_format(
         legend_overlay: root.path(&["chart", "legend"]).is_some_and(|l| bool_val(l, "overlay")),
         ..Default::default()
     });
-    format.legend_overlay = root.path(&["chart", "legend"]).is_some_and(|legend| bool_val(legend, "overlay"));
+    if let Some(legend) = root.path(&["chart", "legend"]) {
+        format.legend_overlay = bool_val(legend, "overlay");
+    }
     merge_native_surface_with(&mut format.legend, root.path(&["chart", "legend", "spPr"]), pictures);
     read_data_label_options(&mut format, plot, pictures);
     let axis_ids: Vec<(&El, Option<&str>)> =
         plot.children.iter().filter(|a| matches!(a.name.as_str(), "catAx" | "dateAx" | "valAx")).map(|a| (a, a.child_val("axId"))).collect();
-    let scatter_axes = matches!(primary_kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
-    let role_is_x = |a: &El| {
-        if scatter_axes {
-            a.name == "valAx" && matches!(a.child_val("axPos"), Some("b" | "t"))
-        } else {
-            matches!(a.name.as_str(), "catAx" | "dateAx")
-        }
-    };
+    // Options follow where the axis is drawn: a horizontal bar chart's bottom value axis is the
+    // X axis its renderer reads the numeric scale from, its left category axis the Y axis.
+    let role_is_x = |a: &El| drawn_role_is_x(a.child_val("axPos"), a.name.as_str());
     let primary_axis = |a: &&(&El, Option<&str>)| a.1.is_some_and(|id| primary.contains(&id));
     for x in [true, false] {
         let Some((axis, _)) =
@@ -1039,6 +1060,17 @@ fn read_format(
             series_index += 1;
         }
     }
+    // A series' own `c:dLbls` block belongs to that series alone: keep it distinct from the
+    // chart group's overrides, or a deleted/restyled label in one series would apply to every
+    // series at the same point index.
+    for (ordinal, ser) in xml_series.iter().enumerate() {
+        let Some(dl) = ser.child("dLbls") else { continue };
+        let mut points = std::collections::BTreeMap::new();
+        read_point_labels(&mut points, dl, pictures);
+        if !points.is_empty() {
+            format.series.entry(model_index(ordinal)).or_default().label_points = points;
+        }
+    }
     let bar_chart = plot.children.iter().find(|g| g.name == "barChart");
     format.gap_width = bar_chart.and_then(|group| group.child_val("gapWidth")).and_then(|s| s.parse::<f32>().ok()).filter(|v| *v != 150.0);
     format.overlap = bar_chart.and_then(|group| {
@@ -1048,7 +1080,7 @@ fn read_format(
     });
     merge_native_surface_with(&mut format.plot_area, plot.child("spPr"), pictures);
     merge_native_surface_with(&mut format.chart_area, root.child("spPr"), pictures);
-    merge_native_text(&mut format, root, plot, pictures, primary);
+    merge_native_text(&mut format, root, plot, pictures, primary, primary_kind);
     sanitize_chart_format(&mut format);
     format
 }
@@ -1132,8 +1164,9 @@ fn read_point_labels(points: &mut std::collections::BTreeMap<u16, gridcraft_mode
 }
 
 /// Reads chart-group data-label options into the format. Only a `dLbls` that shows labels
-/// speaks for the group options; per-point overrides are read from the chart group and from
-/// each series. A disabled group leaves the extension's stored options untouched.
+/// speaks for the group options; per-point overrides in the group's block apply chart-wide. Each
+/// series' own block is read separately into that series' `ChartSeriesFormat::label_points`.
+/// A disabled group leaves the extension's stored options untouched.
 fn read_data_label_options(format: &mut gridcraft_model::ChartFormat, plot: &El, pictures: PictureLookup<'_>) {
     let groups: Vec<&El> = plot.children.iter().filter(|g| group_kind(g).is_some()).collect();
     // The first group whose `dLbls` actually shows labels speaks for the options; a later group
@@ -1142,11 +1175,6 @@ fn read_data_label_options(format: &mut gridcraft_model::ChartFormat, plot: &El,
     let mut points = std::collections::BTreeMap::new();
     for g in &groups {
         if let Some(dl) = g.child("dLbls") {
-            read_point_labels(&mut points, dl, pictures);
-        }
-    }
-    for series in groups.iter().flat_map(|g| g.children.iter()).filter(|e| e.name == "ser") {
-        if let Some(dl) = series.child("dLbls") {
             read_point_labels(&mut points, dl, pictures);
         }
     }
@@ -1405,9 +1433,14 @@ fn read_pattern(fill: &El) -> Option<ChartPattern> {
 /// One `a:gs` gradient stop: its position in permille, colour, and optional 0–100 opacity.
 fn read_gradient_stop(gs: &El) -> Option<ChartGradientStop> {
     let pos = gs.attr_u32("pos")?;
-    let color = gs.child("srgbClr")?;
-    let rgb = Color::from_hex(color.attr("val")?)?.resolve(&Default::default())?;
-    let alpha = color.child_val("alpha").and_then(|value| value.parse::<f32>().ok()).map(|value| (value / 1000.0).round().clamp(0.0, 100.0) as u8);
+    // Resolve any supported DrawingML colour (RGB, scheme, system) the same way the rest of the
+    // read path does (see `dml_color` / `pattern_colour` / `read_rgba`): the workbook theme is
+    // not carried by `Ctx` at chart-read time, so scheme colours resolve against the default
+    // theme. Preserves the colour's alpha from its own `a:alpha` child.
+    let color = dml_color(gs)?;
+    let rgb = color.resolve(&Default::default())?;
+    let color_el = gs.child("srgbClr").or_else(|| gs.child("schemeClr")).or_else(|| gs.child("sysClr"))?;
+    let alpha = color_el.child_val("alpha").and_then(|value| value.parse::<f32>().ok()).map(|value| (value / 1000.0).round().clamp(0.0, 100.0) as u8);
     // `a:gs@pos` is in 1000ths of a percent; the model keeps permille.
     let pos = ((pos + 50) / 100).min(1000) as u16;
     Some(ChartGradientStop { pos, color: [rgb[0], rgb[1], rgb[2], 255], alpha })
@@ -1673,8 +1706,17 @@ pub(crate) fn part_states_effects(part: &El) -> bool {
 }
 
 /// Reads the chart's native `c:txPr` text properties into their roles: the chart-wide default,
-/// title, legend, data labels, and each primary axis's tick labels and title.
-fn merge_native_text(format: &mut gridcraft_model::ChartFormat, root: &El, plot: &El, pictures: PictureLookup<'_>, primary: &[&str]) {
+/// title, legend, data labels, and each primary axis's tick labels and title. Tick styles follow
+/// where the axis is drawn; title styles follow the title text, which keeps the category axis in
+/// the X titles (see [`drawn_role_is_x`] and [`title_role_is_x`]).
+fn merge_native_text(
+    format: &mut gridcraft_model::ChartFormat,
+    root: &El,
+    plot: &El,
+    pictures: PictureLookup<'_>,
+    primary: &[&str],
+    primary_kind: ChartKind,
+) {
     fn merge(format: &mut gridcraft_model::ChartFormat, role: &str, part: Option<&El>, pictures: PictureLookup<'_>) {
         let Some(part) = part else { return };
         let native = text_props_from_part_with(part, pictures);
@@ -1692,25 +1734,26 @@ fn merge_native_text(format: &mut gridcraft_model::ChartFormat, root: &El, plot:
     merge(format, "title", root.path(&["chart", "title"]), pictures);
     merge(format, "legend", root.path(&["chart", "legend"]), pictures);
     merge(format, "data_labels", plot.children.iter().filter(|g| group_kind(g).is_some()).find_map(|g| g.child("dLbls")), pictures);
-    // The category axis is the chart's x role wherever it is drawn (a bar chart puts it on the
-    // left); a value axis is x only as a scatter chart's horizontal axis.
-    let role_is_x = |a: &El| match a.name.as_str() {
-        "catAx" | "dateAx" => true,
-        _ => matches!(a.child_val("axPos"), Some("b" | "t")),
-    };
+    let scatter = matches!(primary_kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
     let axes = || {
         plot.children.iter().filter(|a| matches!(a.name.as_str(), "catAx" | "dateAx" | "valAx")).map(|a| {
             let id = a.child_val("axId");
             (a, id.is_some_and(|id| primary.contains(&id)))
         })
     };
+    let tick_is_x = |a: &El| drawn_role_is_x(a.child_val("axPos"), a.name.as_str());
+    let title_is_x = |a: &El| title_role_is_x(a.child_val("axPos"), a.name.as_str(), scatter);
     for x in [true, false] {
-        let Some((axis, _)) = axes().find(|a| role_is_x(a.0) == x && a.1).or_else(|| axes().find(|a| role_is_x(a.0) == x)) else {
+        let Some((axis, _)) = axes().find(|a| tick_is_x(a.0) == x && a.1).or_else(|| axes().find(|a| tick_is_x(a.0) == x)) else {
             continue;
         };
-        let (tick, title) = if x { ("x_axis", "x_axis_title") } else { ("y_axis", "y_axis_title") };
-        merge(format, tick, axis.child("txPr"), pictures);
-        merge(format, title, axis.child("title"), pictures);
+        merge(format, if x { "x_axis" } else { "y_axis" }, axis.child("txPr"), pictures);
+    }
+    for x in [true, false] {
+        let Some((axis, _)) = axes().find(|a| title_is_x(a.0) == x && a.1).or_else(|| axes().find(|a| title_is_x(a.0) == x)) else {
+            continue;
+        };
+        merge(format, if x { "x_axis_title" } else { "y_axis_title" }, axis.child("title"), pictures);
     }
 }
 
@@ -1792,8 +1835,11 @@ fn read_picture_fill(fill: Option<&El>, pictures: PictureLookup<'_>) -> Option<C
     }
     let percent = |e: &El, name: &str| e.attr(name).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 1000.0);
     if let Some(src) = fill.child("srcRect") {
+        // ISO/IEC 29500 `a:srcRect` offsets are insets from each corresponding edge; the model
+        // stores the source rectangle as `[left, top, right, bottom]` coordinates in percent, so
+        // the right and bottom edges come back as `100 - inset`.
         let pct = |name: &str| percent(src, name).unwrap_or(0.0);
-        picture.source_rect = Some([pct("l"), pct("t"), pct("r"), pct("b")]);
+        picture.source_rect = Some([pct("l"), pct("t"), (100.0 - pct("r")).max(0.0), (100.0 - pct("b")).max(0.0)]);
     }
     picture.tile = fill.child("tile").map(|tile| ChartTile {
         offset_x: percent(tile, "tx"),
@@ -2152,13 +2198,14 @@ fn blip_fill_xml(picture: &ChartPictureFill, rid: &str) -> String {
         }
     }
     if let Some([left, top, right, bottom]) = picture.source_rect {
+        // Inverse of the read conversion: the model's right/bottom coordinates become insets.
         let _ = write!(
             s,
             "<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
             percent_attr(left),
             percent_attr(top),
-            percent_attr(right),
-            percent_attr(bottom)
+            percent_attr((100.0 - right).max(0.0)),
+            percent_attr((100.0 - bottom).max(0.0))
         );
     }
     match &picture.tile {
@@ -2262,6 +2309,19 @@ fn sanitize_shadow(mut shadow: ChartShadow) -> Option<ChartShadow> {
 
 /// Drops effect values DrawingML cannot express (negative or non-finite lengths, out-of-range
 /// opacity, unknown shadow alignment) and normalizes directions to 0–360°.
+fn sanitize_point_label(label: &mut gridcraft_model::ChartPointLabels) {
+    label.position = label.position.take().and_then(|position| label_position_to_model(&position).map(str::to_string));
+    label.number_format = label.number_format.take().filter(|format| !format.is_empty() && format.len() <= 256);
+    label.fill.gradient = label.fill.gradient.take().and_then(|gradient| gradient.sanitized());
+    label.fill.pattern = label.fill.pattern.take().and_then(|pattern| pattern.sanitized());
+    label.fill.picture = label.fill.picture.take().and_then(|picture| picture.sanitized());
+    sanitize_effects(&mut label.fill.effects);
+    label.text.gradient = label.text.gradient.take().and_then(|gradient| gradient.sanitized());
+    label.text.pattern = label.text.pattern.take().and_then(|pattern| pattern.sanitized());
+    label.text.picture = label.text.picture.take().and_then(|picture| picture.sanitized());
+    sanitize_effects(&mut label.text.effects);
+}
+
 fn sanitize_effects(effects: &mut ChartEffects) {
     let length = |value: Option<f32>| value.filter(|value| value.is_finite() && *value >= 0.0);
     effects.blur = effects.blur.take().filter(|blur| blur.radius.is_finite() && blur.radius >= 0.0);
@@ -2354,6 +2414,15 @@ pub(crate) fn sanitize_chart_format(format: &mut gridcraft_model::ChartFormat) {
             kept += 1;
             kept <= MAX_POINT_FORMATS
         });
+        let mut kept = 0;
+        style.label_points.retain(|_, label| {
+            sanitize_point_label(label);
+            if *label == gridcraft_model::ChartPointLabels::default() {
+                return false;
+            }
+            kept += 1;
+            kept <= MAX_POINT_FORMATS
+        });
     }
     format.series.retain(|_, style| *style != gridcraft_model::ChartSeriesFormat::default());
 
@@ -2410,6 +2479,10 @@ fn clear_pictures(format: &mut gridcraft_model::ChartFormat, written: Option<&st
     }
     for style in format.series.values_mut() {
         clear(&mut style.picture);
+        for label in style.label_points.values_mut() {
+            clear(&mut label.fill.picture);
+            clear(&mut label.text.picture);
+        }
     }
 }
 
@@ -3199,6 +3272,13 @@ fn series_xml(s: &Series, idx: usize, g: G, style: SeriesStyle<'_>, sink: &mut d
             }
         }
     }
+    // A series' own label overrides sit after its points and before its trendlines in every
+    // series type that carries `dLbls` (radar has none).
+    if !matches!(g, G::Radar)
+        && let Some(labels) = stored.or(spec)
+    {
+        x.push_str(&series_labels_xml(&labels.label_points, sink));
+    }
     // Trendlines sit between dLbls and the data in CT_LineSer, CT_BarSer, CT_AreaSer,
     // CT_ScatterSer and CT_BubbleSer; pie and radar series have none.
     if !matches!(g, G::Pie | G::Doughnut | G::Radar) {
@@ -3389,10 +3469,27 @@ fn point_labels_xml(index: u16, label: &gridcraft_model::ChartPointLabels, sink:
     s
 }
 
+/// A series' own `c:dLbls` with only its point overrides: the block is scoped to this series, so
+/// the same index in another series keeps its label.
+fn series_labels_xml(points: &std::collections::BTreeMap<u16, gridcraft_model::ChartPointLabels>, sink: &mut dyn PictureSink) -> String {
+    let mut s = String::new();
+    for (index, label) in points {
+        if *label != gridcraft_model::ChartPointLabels::default() {
+            if s.is_empty() {
+                s.push_str("<c:dLbls>");
+            }
+            s.push_str(&point_labels_xml(*index, label, sink));
+        }
+    }
+    if !s.is_empty() {
+        s.push_str("</c:dLbls>");
+    }
+    s
+}
+
 fn dlbls(ch: &Chart, sink: &mut dyn PictureSink) -> String {
     let show = ch.data_labels;
     let options = ch.format.data_label_options.as_ref().filter(|_| show);
-    let role_txpr = text_txpr_with(ch.format.text.get("data_labels"), "c", sink);
     let mut s = String::from("<c:dLbls>");
     match options {
         Some(options) => {
@@ -3413,7 +3510,10 @@ fn dlbls(ch: &Chart, sink: &mut dyn PictureSink) -> String {
             if text_has_props(&merged) {
                 s.push_str(&text_txpr_with(Some(&merged), "c", sink));
             } else {
-                s.push_str(&role_txpr);
+                // Only this branch serializes the role's `txPr`: building it eagerly would embed
+                // (and picture-track) the role's fill even when the merged option text replaces
+                // it, so clearing the option fill later could not restore the role's picture.
+                s.push_str(&text_txpr_with(ch.format.text.get("data_labels"), "c", sink));
             }
             if let Some(position) = options.position.as_deref().and_then(label_position_to_xml) {
                 let _ = write!(s, "<c:dLblPos val=\"{position}\"/>");
@@ -3434,6 +3534,7 @@ fn dlbls(ch: &Chart, sink: &mut dyn PictureSink) -> String {
             }
         }
         None => {
+            let role_txpr = text_txpr_with(ch.format.text.get("data_labels"), "c", sink);
             let _ = write!(
                 s,
                 "{role_txpr}<c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/>",
@@ -3568,9 +3669,11 @@ fn axis_xml(a: &Ax<'_>, chart: &Chart, sink: &mut dyn PictureSink) -> String {
     }
     let _ = write!(s, "</c:scaling><c:delete val=\"{}\"/><c:axPos val=\"{}\"/>", a.delete as u8, a.pos);
     let scatter = matches!(chart.kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
-    // A scatter or bubble value axis lying along the bottom or top is the *horizontal* axis even
-    // though it is not a category axis; a horizontal bar chart's value axis stays in the Y roles.
-    let x_roles = a.cat || (scatter && matches!(a.pos, "b" | "t"));
+    // Tick styles follow where the axis is drawn, like the options above; title styles follow the
+    // title text, which keeps the category axis in the X titles (a scatter chart's bottom value
+    // axis is the horizontal one).
+    let tick_role_x = drawn_role_is_x(Some(a.pos), if a.cat { "catAx" } else { "valAx" });
+    let title_role_x = title_role_is_x(Some(a.pos), if a.cat { "catAx" } else { "valAx" }, scatter);
     let category_grid = if scatter { matches!(a.pos, "b" | "t") } else { a.cat };
     if a.grid || (a.id <= 2 && category_grid && chart.format.vertical_gridlines) {
         // Stroke names follow visual orientation; visibility remains category/value-role based.
@@ -3583,7 +3686,7 @@ fn axis_xml(a: &Ax<'_>, chart: &Chart, sink: &mut dyn PictureSink) -> String {
         }
     }
     if let Some(t) = a.title {
-        let role = if x_roles { "x_axis_title" } else { "y_axis_title" };
+        let role = if title_role_x { "x_axis_title" } else { "y_axis_title" };
         s.push_str(&title_xml(t, chart.format.text.get(role), sink));
     }
     let _ = write!(
@@ -3600,7 +3703,7 @@ fn axis_xml(a: &Ax<'_>, chart: &Chart, sink: &mut dyn PictureSink) -> String {
         sink,
     ));
     if a.id <= 2 {
-        let role = if x_roles { "x_axis" } else { "y_axis" };
+        let role = if tick_role_x { "x_axis" } else { "y_axis" };
         s.push_str(&text_txpr_with(chart.format.text.get(role), "c", sink));
     }
     let _ = write!(s, "<c:crossAx val=\"{}\"/><c:crosses val=\"{}\"/>", a.cross, if a.crosses_max { "max" } else { "autoZero" });
